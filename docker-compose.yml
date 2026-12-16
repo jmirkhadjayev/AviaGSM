@@ -1,0 +1,64 @@
+# AviaGMS: ilova + PostgreSQL + kundalik zaxira nusxa.
+# Birinchi o'rnatish — docs/DEPLOY.md
+services:
+  db:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: aviagms
+      POSTGRES_USER: aviagms
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD .env da berilishi kerak}
+      TZ: Asia/Tashkent
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aviagms -d aviagms"]
+      interval: 10s
+      retries: 10
+
+  app:
+    build: { context: ., target: runner }
+    restart: unless-stopped
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      DATABASE_URL: postgresql://aviagms:${POSTGRES_PASSWORD}@db:5432/aviagms?schema=public
+    # «Тизим ҳолати» sahifasi oxirgi zaxira nusxani ko'rsatadi (faqat o'qish)
+    volumes:
+      - ./backups:/backups:ro
+    depends_on:
+      db: { condition: service_healthy }
+    # Faqat lokal: tashqariga HTTPS reverse proxy (nginx) orqali chiqariladi
+    ports:
+      - "127.0.0.1:${APP_PORT:-3100}:3100"
+
+  # Kundalik zaxira: har kuni 02:00 da pg_dump, BACKUP_KEEP_DAYS kundan eskilari o'chiriladi
+  backup:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGUSER: aviagms
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGDATABASE: aviagms
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+      TZ: Asia/Tashkent
+    volumes:
+      - ./backups:/backups
+      - ./scripts/backup.sh:/backup.sh:ro
+    entrypoint: ["sh", "/backup.sh"]
+    depends_on:
+      db: { condition: service_healthy }
+
+  # Bir martalik buyruqlar: sxema, bootstrap. Masalan: docker compose run --rm tools npx prisma migrate deploy
+  tools:
+    build: { context: ., target: builder }
+    profiles: ["tools"]
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      DATABASE_URL: postgresql://aviagms:${POSTGRES_PASSWORD}@db:5432/aviagms?schema=public
+      NODE_ENV: production
+    depends_on:
+      db: { condition: service_healthy }
+
+volumes:
+  pgdata:

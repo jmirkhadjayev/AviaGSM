@@ -1,0 +1,5 @@
+# Satr oxiri doim LF (Docker ichidagi .sh skriptlar CRLF bilan ishlamaydi)
+* text=auto eol=lf
+*.pdf binary
+*.png binary
+*.xlsx binary

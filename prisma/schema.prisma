@@ -1,0 +1,562 @@
+// AviaGMS — aviatsiya yoqilg'isi ta'minoti, ombor hisobi, logistika va tannarx tizimi.
+// Barcha massalar butun kilogrammda (Int) saqlanadi: TZ 5-tuzatish (1 kg aniqlik).
+// Stavkalar kodda yozilmaydi: Rate/RailTariff/ExchangeRate jadvallarida sanasi bilan saqlanadi.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────── Foydalanuvchilar va rollar ─────────────
+
+enum Role {
+  ADMIN // Administrator: to'liq
+  MANAGEMENT // Rahbariyat (Rais): faqat ko'rish
+  LOGISTICS // Logistika: shartnomalar, vagonlar, xarajatlar, pereброska buyruqlari
+  OPERATOR // Aeroport operatori: o'z aeroporti operatsiyalari
+  AIRPORT_HEAD // Aeroport rahbari: kunlik ma'lumotni tasdiqlaydi
+  ACCOUNTANT // Buxgalter: moddiy hisobot, akt-sverka, oyni yopish
+  COMMERCE // Tijorat: sotuv narxlarini kiritadi, tannarxni ko'radi
+}
+
+model User {
+  id           Int      @id @default(autoincrement())
+  login        String   @unique
+  passwordHash String
+  fullName     String
+  role         Role
+  airportId    Int? // OPERATOR, AIRPORT_HEAD, ACCOUNTANT uchun majburiy
+  airport      Airport? @relation(fields: [airportId], references: [id])
+  telegramChat String? // shaxsiy chat ID: ogohlantirishlar rol va aeroport bo'yicha shu yerga
+  telegramLinkCode String? // bir martalik bog'lash kodi (/start KOD)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  totpSecret   String? // base32; totpEnabled=true bo'lgandan keyin kirishda kod so'raladi
+  totpEnabled  Boolean  @default(false)
+  lang         String   @default("uz") // interfeys tili: uz | ru
+  sessionVersion   Int      @default(0) // oshirilsa — barcha ochiq sessiyalar bekor (bloklash, rol/parol o'zgarishi)
+  mustChangePassword Boolean @default(false) // admin yaratgan/tiklagan parol — birinchi kirishda almashtiriladi
+
+  createdOps  Operation[]     @relation("opCreatedBy")
+  documents   Document[]
+  approvals   DayApproval[]
+  auditLogs   AuditLog[]
+}
+
+// ───────────── Spravochniklar ─────────────
+
+enum SiteKind {
+  AIRPORT
+  DEPOT // Vostochniy obyekti (TZ savoli 6: aniqlashtirilsin)
+  RENTED // Ijara omborlari
+}
+
+model Airport {
+  id     Int      @id @default(autoincrement())
+  code   String   @unique // IATA: TAS, SKD, BHK ...
+  nameUz String
+  nameRu String
+  kind   SiteKind @default(AIRPORT)
+  active Boolean  @default(true)
+
+  tanks        Tank[]
+  users        User[]
+  operations   Operation[]      @relation("opAirport")
+  counterOps   Operation[]      @relation("opCounterAirport")
+  wagons       Wagon[]
+  batches      Batch[]
+  railTariffs  RailTariff[]
+  approvals    DayApproval[]
+  openings     OpeningBalance[]
+  measurements TankMeasurement[]
+  monthCloses  MonthClose[]
+  salePrices   SalePrice[]
+  history      ConsumptionHistory[]
+}
+
+model FuelGrade {
+  id   Int    @id @default(autoincrement())
+  code String @unique // TS1, RT, JETA1, JETA1_SS
+  name String // ТС-1, РТ, Jet A-1, Jet A-1 ярим синтетик
+
+  tanks      Tank[]
+  operations Operation[]
+  contracts  Contract[]
+  openings   OpeningBalance[]
+  salePrices SalePrice[]
+  history    ConsumptionHistory[]
+}
+
+enum OwnerKind {
+  COMPANY // AO В«Uzbekistan AirportsВ»
+  AIRLINE // Uzbekistan Airways (UA) va b.
+  GOVERNMENT_RESERVE // Hukumat zaxirasi — ta'minlanganlikdan ayiriladi
+  DEFENSE // MO — ta'minlanganlikdan ayiriladi
+  OTHER // SEG va b.
+}
+
+model Owner {
+  id               Int       @id @default(autoincrement())
+  code             String    @unique
+  name             String
+  kind             OwnerKind
+  // true bo'lsa bu egadagi qoldiq "ishlatish mumkin" hisobiga kirmaydi (TZ 6-tuzatish)
+  excludeFromSupply Boolean  @default(false)
+
+  operations     Operation[]      @relation("opOwner")
+  counterOps     Operation[]      @relation("opCounterOwner")
+  openings       OpeningBalance[]
+  contracts      Contract[]
+}
+
+model Airline {
+  id      Int     @id @default(autoincrement())
+  code    String  @unique // IATA/ICAO
+  name    String
+  active  Boolean @default(true)
+
+  operations Operation[]
+  salePrices SalePrice[]
+  history    ConsumptionHistory[]
+}
+
+enum SupplierKind {
+  LOCAL // BNPZ, FNPZ — narx so'mda, QQS bilan
+  IMPORT_USD // import, shartnoma narxi USD (QQSsiz)
+  IMPORT_UZS // import, narx so'mda
+}
+
+model Supplier {
+  id       Int          @id @default(autoincrement())
+  code     String       @unique
+  name     String
+  kind     SupplierKind
+  station  String? // jo'natish stansiyasi (T/Y matritsasi uchun): Buxoro, Farg'ona, Saraxs
+  contracts Contract[]
+}
+
+model Tank {
+  id          Int        @id @default(autoincrement())
+  airportId   Int
+  airport     Airport    @relation(fields: [airportId], references: [id])
+  code        String // R-1, R-2 ...
+  gradeId     Int?
+  grade       FuelGrade? @relation(fields: [gradeId], references: [id])
+  capacityM3  Int // nominal sig'im
+  capacityKg  Int // ekspluatatsion sig'im, kg (zichlik bo'yicha aeroport kiritadi)
+  techKg      Int // texnologik (o'lik) qoldiq, kg
+  inService   Boolean    @default(true) // false = ta'mirda, sig'imga qo'shilmaydi
+
+  operations   Operation[]
+  measurements TankMeasurement[]
+  calibration  TankCalibration[]
+
+  @@unique([airportId, code])
+}
+
+// Sanali stavkalar: BIRJA, STATION, IM74, IM40 ($/tn), EXCISE_UZS (so'm/tn), VAT_PCT, EXTRA_DUTY_PCT, EXTRA_DUTY_MIN_USD
+model Rate {
+  id        Int      @id @default(autoincrement())
+  key       String
+  value     Decimal  @db.Decimal(18, 6)
+  validFrom DateTime @db.Date
+  note      String?
+  createdAt DateTime @default(now())
+
+  @@unique([key, validFrom])
+}
+
+model ExchangeRate {
+  id       Int      @id @default(autoincrement())
+  date     DateTime @db.Date
+  currency String   @default("USD")
+  rate     Decimal  @db.Decimal(14, 4) // 1 USD = X so'm (MB)
+  source   String   @default("CBU") // CBU | MANUAL
+
+  @@unique([date, currency])
+}
+
+model RailTariff {
+  id          Int      @id @default(autoincrement())
+  fromStation String
+  airportId   Int
+  airport     Airport  @relation(fields: [airportId], references: [id])
+  usdPerTon   Decimal  @db.Decimal(10, 2)
+  transitDays Int // yo'l kunlari; ETA = jo'natish + transit + 1 zaxira kun
+  validFrom   DateTime @db.Date
+
+  @@unique([fromStation, airportId, validFrom])
+}
+
+// ───────────── Shartnomalar, partiyalar, vagonlar ─────────────
+
+enum PaymentStatus {
+  UNPAID
+  PARTIAL
+  PAID
+}
+
+model Contract {
+  id            Int           @id @default(autoincrement())
+  number        String        @unique
+  date          DateTime      @db.Date
+  supplierId    Int
+  supplier      Supplier      @relation(fields: [supplierId], references: [id])
+  gradeId       Int
+  grade         FuelGrade     @relation(fields: [gradeId], references: [id])
+  ownerId       Int
+  owner         Owner         @relation(fields: [ownerId], references: [id])
+  volumeKg      Int
+  price         Decimal       @db.Decimal(18, 4) // 1 tn narxi shartnoma valyutasida
+  currency      String // USD | UZS
+  priceWithVat  Boolean       @default(false)
+  paymentStatus PaymentStatus @default(UNPAID)
+  closed        Boolean       @default(false)
+
+  batches Batch[]
+}
+
+// Partiya = shartnoma x manzil aeroport. Tannarx partiya bo'yicha hisoblanadi.
+model Batch {
+  id          Int        @id @default(autoincrement())
+  code        String     @unique // Import-07, FNPZ-118 ...
+  contractId  Int
+  contract    Contract   @relation(fields: [contractId], references: [id])
+  airportId   Int
+  airport     Airport    @relation(fields: [airportId], references: [id])
+  wagons      Wagon[]
+  cost        CostSheet?
+  documents   Document[]
+}
+
+enum DocKind {
+  INVOICE // Invoys / hisob-faktura
+  ST1 // ST-1 sertifikati
+  QUALITY_PASSPORT // Sifat pasporti
+  WAYBILL // Nakladnoy
+  CUSTOMS_DECL // BYuD
+  RAIL_INVOICE // T/Y hisob-fakturasi
+  OTHER
+}
+
+// Partiya (va ixtiyoriy — aniq vagon) hujjatlari. Fayl bazada saqlanadi: kundalik zaxira nusxaga kiradi (TZ 3-bo'lim)
+model Document {
+  id           Int      @id @default(autoincrement())
+  batchId      Int
+  batch        Batch    @relation(fields: [batchId], references: [id])
+  wagonId      Int?
+  wagon        Wagon?   @relation(fields: [wagonId], references: [id])
+  kind         DocKind
+  number       String?
+  fileName     String
+  mime         String
+  size         Int
+  data         Bytes
+  uploadedById Int
+  uploadedBy   User     @relation(fields: [uploadedById], references: [id])
+  createdAt    DateTime @default(now())
+
+  @@index([batchId])
+}
+
+enum WagonStatus {
+  PLANNED // Rejalashtirilgan
+  IN_TRANSIT // Yuklandi / yo'lda
+  ARRIVED // Yetib keldi
+  UNLOADING // Slivga tayyorlanmoqda
+  ACCEPTED // Qabul qilindi (fakt vazn)
+  PARTIAL // Qisman qabul
+  REJECTED // Rad etildi (sifat)
+  REDIRECTED // Boshqa aeroportga yo'naltirildi
+}
+
+model Wagon {
+  id            Int         @id @default(autoincrement())
+  number        String
+  enakl         String?
+  batchId       Int
+  batch         Batch       @relation(fields: [batchId], references: [id])
+  airportId     Int // joriy manzil (yo'naltirilsa o'zgaradi)
+  airport       Airport     @relation(fields: [airportId], references: [id])
+  fromStation   String
+  enaklWeightKg Int
+  factWeightKg  Int?
+  shippedAt     DateTime    @db.Date
+  expectedAt    DateTime    @db.Date // avtomatik: shippedAt + transit + 1
+  arrivedAt     DateTime?   @db.Date
+  status        WagonStatus @default(IN_TRANSIT)
+  hasSt1        Boolean     @default(false) // ST-1 sertifikati: bor -> qo'shimcha boj 0
+  operations Operation[]
+  documents  Document[]
+
+  @@unique([number, shippedAt])
+}
+
+model CostSheet {
+  id         Int      @id @default(autoincrement())
+  batchId    Int      @unique
+  batch      Batch    @relation(fields: [batchId], references: [id])
+  // Prognoz/fakt kirish ma'lumotlari (stavkalar snapshot'i bilan) — CostInput tipi
+  forecast   Json
+  fact       Json?
+  locked     Boolean  @default(false) // BYuD va T/Y hujjatlari kelgach qulflanadi
+  lockedAt   DateTime?
+  updatedAt  DateTime @updatedAt
+}
+
+model SalePrice {
+  id         Int       @id @default(autoincrement())
+  gradeId    Int
+  grade      FuelGrade @relation(fields: [gradeId], references: [id])
+  airportId  Int?
+  airport    Airport?  @relation(fields: [airportId], references: [id])
+  airlineId  Int? // null = barcha aviakompaniyalar uchun bazaviy narx
+  airline    Airline?  @relation(fields: [airlineId], references: [id])
+  usdPerTon  Decimal   @db.Decimal(12, 2) // QQSsiz
+  validFrom  DateTime  @db.Date
+}
+
+// ───────────── Ombor operatsiyalari ─────────────
+
+enum OpType {
+  DRAIN // Sliv (kirim)
+  TRANSFER_IN // Pereброска keldi (kirim)
+  LOAN_RETURN_IN // Qarz qaytarildi (kirim)
+  INVENTORY_SURPLUS // Inventarizatsiya ortiqcha (kirim)
+  REFUEL // Zapravka (chiqim)
+  TRANSFER_OUT // Pereброска ketdi (chiqim)
+  LOAN_OUT // Qarzga berildi (chiqim)
+  NATURAL_LOSS // Tabiiy kamayish (chiqim)
+  INVENTORY_SHORTAGE // Inventarizatsiya kamomad (chiqim)
+}
+
+enum OpStatus {
+  DRAFT // Qoralama
+  SUBMITTED // Tasdiqlashga yuborildi
+  APPROVED
+  RETURNED // Rahbar qaytardi
+  CANCELLED // Storno (tasdiqlangan kunni tuzatish) — balansga kirmaydi, tarixda qoladi
+}
+
+model Operation {
+  id                 Int        @id @default(autoincrement())
+  airportId          Int
+  airport            Airport    @relation("opAirport", fields: [airportId], references: [id])
+  day                DateTime   @db.Date // hisob kuni
+  at                 DateTime // aniq vaqt
+  type               OpType
+  gradeId            Int
+  grade              FuelGrade  @relation(fields: [gradeId], references: [id])
+  ownerId            Int
+  owner              Owner      @relation("opOwner", fields: [ownerId], references: [id])
+  tankId             Int?
+  tank               Tank?      @relation(fields: [tankId], references: [id])
+  airlineId          Int? // REFUEL
+  airline            Airline?   @relation(fields: [airlineId], references: [id])
+  counterAirportId   Int? // TRANSFER_IN/OUT
+  counterAirport     Airport?   @relation("opCounterAirport", fields: [counterAirportId], references: [id])
+  counterOwnerId     Int? // LOAN_OUT/LOAN_RETURN_IN
+  counterOwner       Owner?     @relation("opCounterOwner", fields: [counterOwnerId], references: [id])
+  wagonId            Int? // DRAIN
+  wagon              Wagon?     @relation(fields: [wagonId], references: [id])
+  docNo              String? // ordner/akt raqami
+  aircraft           String? // VS turi / bort
+  volumeL            Int?
+  densityKgM3        Decimal?   @db.Decimal(6, 1)
+  temperatureC       Decimal?   @db.Decimal(4, 1)
+  massKg             Int // hajm x zichlikdan hisoblanadi yoki to'g'ridan (tabiiy kamayish)
+  status             OpStatus   @default(DRAFT)
+  note               String?
+  createdById        Int
+  createdBy          User       @relation("opCreatedBy", fields: [createdById], references: [id])
+  createdAt          DateTime   @default(now())
+  correctsId         Int? // shu operatsiya qaysi (storno qilingan) operatsiyaning tuzatilgani
+  corrects           Operation? @relation("opCorrection", fields: [correctsId], references: [id])
+  correctedBy        Operation[] @relation("opCorrection")
+  corrections        CorrectionRequest[] @relation("corrOp")
+
+  @@index([airportId, day])
+  @@index([airportId, gradeId, ownerId, day])
+  @@index([type, day]) // aeroport filtrisiz oyna so'rovlari (30 kunlik sarf, panel)
+}
+
+// Ishga tushirish sanasidagi qoldiqlar (ma'lumot ko'chirish)
+model OpeningBalance {
+  id        Int       @id @default(autoincrement())
+  airportId Int
+  airport   Airport   @relation(fields: [airportId], references: [id])
+  gradeId   Int
+  grade     FuelGrade @relation(fields: [gradeId], references: [id])
+  ownerId   Int
+  owner     Owner     @relation(fields: [ownerId], references: [id])
+  asOf      DateTime  @db.Date // shu kun BOSHIDAGI qoldiq
+  massKg    Int
+
+  @@unique([airportId, gradeId, ownerId])
+}
+
+// Ishga tushirishdan OLDINGI sarf (ma'lumot ko'chirish). Qoldiqqa ta'sir qilmaydi —
+// faqat ta'minlanganlik uchun oxirgi 30 kun o'rtacha sarfini birinchi kundan to'g'ri hisoblashga xizmat qiladi.
+model ConsumptionHistory {
+  id        Int       @id @default(autoincrement())
+  airportId Int
+  airport   Airport   @relation(fields: [airportId], references: [id])
+  gradeId   Int
+  grade     FuelGrade @relation(fields: [gradeId], references: [id])
+  airlineId Int?
+  airline   Airline?  @relation(fields: [airlineId], references: [id])
+  day       DateTime  @db.Date
+  massKg    Int
+
+  @@unique([airportId, gradeId, airlineId, day])
+}
+
+model TankMeasurement {
+  id           Int      @id @default(autoincrement())
+  tankId       Int
+  tank         Tank     @relation(fields: [tankId], references: [id])
+  airportId    Int
+  airport      Airport  @relation(fields: [airportId], references: [id])
+  at           DateTime
+  levelMm      Int?
+  volumeL      Int
+  densityKgM3  Decimal  @db.Decimal(6, 1)
+  temperatureC Decimal  @db.Decimal(4, 1)
+  massKg       Int
+  createdById  Int?
+  note         String?
+
+  @@index([airportId, at])
+}
+
+// Rezervuar kalibrovka jadvali: sath (mm) -> hajm (l). Oraliq qiymatlar chiziqli interpolyatsiya.
+model TankCalibration {
+  id      Int  @id @default(autoincrement())
+  tankId  Int
+  tank    Tank @relation(fields: [tankId], references: [id], onDelete: Cascade)
+  levelMm Int
+  volumeL Int
+
+  @@unique([tankId, levelMm])
+}
+
+// Tasdiqlangan kundagi operatsiyani tuzatish: operator so'raydi, aeroport rahbari tasdiqlaydi.
+// Asl operatsiya o'chirilmaydi — CANCELLED (storno) bo'ladi, o'rniga yangi operatsiya yoziladi.
+enum CorrectionKind {
+  CANCEL // faqat storno
+  REPLACE // storno + to'g'ri qiymatlar bilan yangi operatsiya
+}
+
+enum CorrectionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model CorrectionRequest {
+  id              Int              @id @default(autoincrement())
+  operationId     Int
+  operation       Operation        @relation("corrOp", fields: [operationId], references: [id])
+  airportId       Int
+  kind            CorrectionKind
+  proposed        Json? // REPLACE: yangi qiymatlar (hajm, zichlik, harorat, massa, ega, aviakompaniya, hujjat, bort)
+  reason          String
+  status          CorrectionStatus @default(PENDING)
+  requestedById   Int
+  requestedAt     DateTime         @default(now())
+  decidedById     Int?
+  decidedAt       DateTime?
+  decisionComment String?
+  newOperationId  Int?
+
+  @@index([airportId, status])
+}
+
+enum DayStatus {
+  PENDING
+  APPROVED
+  RETURNED
+}
+
+model DayApproval {
+  id         Int       @id @default(autoincrement())
+  airportId  Int
+  airport    Airport   @relation(fields: [airportId], references: [id])
+  day        DateTime  @db.Date
+  status     DayStatus @default(PENDING)
+  comment    String?
+  userId     Int?
+  user       User?     @relation(fields: [userId], references: [id])
+  decidedAt  DateTime?
+
+  @@unique([airportId, day])
+}
+
+// Yopilgan oy oxiridagi qoldiq (aeroport x marka x ega). Qoldiq hisobi shundan boshlanadi — yillar o'tib ham tez.
+// Oylar ketma-ket yopiladi va yopilgan oyda o'zgarish yo'q, shuning uchun snapshot doim to'g'ri; qayta ochilsa o'chiriladi.
+model BalanceSnapshot {
+  id        Int    @id @default(autoincrement())
+  airportId Int
+  gradeId   Int
+  ownerId   Int
+  month     String // YYYY-MM — shu oy OXIRIDAGI qoldiq
+  massKg    Int
+
+  @@unique([airportId, gradeId, ownerId, month])
+  @@index([airportId, month])
+}
+
+model MonthClose {
+  id           Int       @id @default(autoincrement())
+  airportId    Int
+  airport      Airport   @relation(fields: [airportId], references: [id])
+  month        String // YYYY-MM
+  closedAt     DateTime  @default(now())
+  closedById   Int
+  reopenReason String? // faqat admin, asos bilan
+
+  @@unique([airportId, month])
+}
+
+// ───────────── Audit va ogohlantirishlar ─────────────
+
+model AuditLog {
+  id       Int      @id @default(autoincrement())
+  userId   Int?
+  user     User?    @relation(fields: [userId], references: [id])
+  entity   String
+  entityId String
+  action   String // CREATE | UPDATE | DELETE | APPROVE | RETURN | LOCK ...
+  before   Json?
+  after    Json?
+  at       DateTime @default(now())
+
+  @@index([entity, entityId])
+}
+
+model Alert {
+  id        Int      @id @default(autoincrement())
+  level     String // RED | YELLOW | INFO
+  text      String // Telegram'ga ketadigan matn: narx/tannarx raqamlarisiz
+  airportId Int?
+  key       String   @unique // takrorlanmaslik uchun: supply:TAS:2026-12-14
+  sentAt    DateTime?
+  recipients Int     @default(0) // nechta chatga yetkazildi
+  createdAt DateTime @default(now())
+}
+
+// Fon vazifalari (MB kursi, ogohlantirishlar) natijasi — «Тизим ҳолати» sahifasi uchun. 30 kundan eskilari o'chiriladi.
+model JobRun {
+  id         Int      @id @default(autoincrement())
+  job        String // scheduler
+  startedAt  DateTime @default(now())
+  durationMs Int
+  ok         Boolean
+  message    String?
+
+  @@index([job, startedAt])
+}
